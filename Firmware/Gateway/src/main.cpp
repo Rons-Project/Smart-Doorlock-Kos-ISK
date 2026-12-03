@@ -17,8 +17,6 @@
 
 #define DOOR_MSG_HEADER 0xD0
 #define DOOR_STATUS_HEADER 0xD1
-#define CMD_RFID_ALLOW 0x03
-#define CMD_RFID_BLOCK 0x04
 #define EVT_LOCKED 0x11
 #define EVT_UNLOCKED 0x12
 #define EVT_BATTERY_SHUTDOWN 0x13
@@ -54,16 +52,9 @@ typedef struct {
 } DoorStatusMessage;
 
 typedef struct {
-  uint8_t activity;
-  bool connected;
-  int battery;
-} DoorState;
-
-typedef struct {
   uint8_t mac[6];
   uint8_t data[8];
   int len;
-  int rssi;
 } RxEvent;
 
 enum State { IDLE, DETECTING, CONFIRMING, ENCRYPTING };
@@ -78,13 +69,10 @@ int eventTail = 0;
 
 int peerCount = 0;
 uint8_t doorlockMac[MAX_ROOMS][6];
-bool rfidAccess[MAX_ROOMS];
-DoorState doors[MAX_ROOMS];
 
 State state = IDLE;
 unsigned long pairingStartedAt = 0;
 unsigned long lastDetectedAt = 0;
-int shownCount = -1;
 int candidateNumber = 0;
 
 uint8_t queueMac[MAX_QUEUE][6];
@@ -100,9 +88,6 @@ unsigned long buttonPressedAt = 0;
 bool buttonHandled = false;
 bool lastYesState = HIGH;
 bool lastNoState = HIGH;
-
-volatile int lastRssi = 0;
-uint8_t lastRssiMac[6];
 
 void computeProof(uint32_t nonce, uint8_t *proofOut) {
   uint8_t fullHash[32];
@@ -125,17 +110,41 @@ void show(const char *line1, const char *line2) {
   display.display();
 }
 
-void showIdle() {
-  char text[8];
-  snprintf(text, sizeof(text), "%d/%d", peerCount, MAX_ROOMS);
-  show("Doorlock", text);
-  shownCount = peerCount;
+// Gambar ulang layar sesuai state sekarang
+void redraw() {
+  char text[16];
+  switch (state) {
+    case IDLE:
+      snprintf(text, sizeof(text), "%d/%d", peerCount, MAX_ROOMS);
+      show("Doorlock", text);
+      break;
+
+    case DETECTING:
+      if (queueCount == 0) {
+        show("Pairing", "Doorlock");
+      } else {
+        snprintf(text, sizeof(text), "%d Doorlock", queueCount);
+        show("Terdeteksi", text);
+      }
+      break;
+
+    case CONFIRMING:
+      snprintf(text, sizeof(text), "Doorlock %d?", candidateNumber);
+      show("Connect", text);
+      break;
+
+    case ENCRYPTING:
+      snprintf(text, sizeof(text), "Doorlock %d", candidateNumber);
+      show("Enkripsi", text);
+      break;
+  }
 }
 
-void showResult(const char *result) {
-  char text[16];
-  snprintf(text, sizeof(text), "Doorlock %d", candidateNumber);
-  show(text, result);
+void showDoorlock(int number, const char *text) {
+  char title[16];
+  snprintf(title, sizeof(title), "Doorlock %d", number);
+  show(title, text);
+  Serial.printf("%s: %s\n", title, text);
   delay(RESULT_SHOW_MS);
 }
 
@@ -165,31 +174,25 @@ bool inList(uint8_t list[][6], int count, const uint8_t *mac) {
   return false;
 }
 
-const char *activityName(uint8_t activity) {
-  switch (activity) {
-    case EVT_LOCKED: return "locked";
-    case EVT_UNLOCKED: return "unlocked";
-    case EVT_BATTERY_SHUTDOWN: return "battery_shutdown";
-    case EVT_RFID_REJECTED: return "rfid_rejected";
-    default: return "-";
+const char *activityName(uint8_t code) {
+  switch (code) {
+    case EVT_LOCKED: return "Locked";
+    case EVT_UNLOCKED: return "Unlocked";
+    case EVT_BATTERY_SHUTDOWN: return "Baterai habis";
+    case EVT_RFID_REJECTED: return "RFID ditolak";
+    default: return "Tidak dikenal";
   }
 }
 
 void savePeers() {
   prefs.putBytes("slots", doorlockMac, sizeof(doorlockMac));
-  prefs.putBytes("rfid", rfidAccess, sizeof(rfidAccess));
-  prefs.putBytes("doors", doors, sizeof(doors));
 }
 
 void loadPeers() {
   memset(doorlockMac, 0, sizeof(doorlockMac));
   prefs.getBytes("slots", doorlockMac, sizeof(doorlockMac));
-  bool hasRfid = prefs.getBytes("rfid", rfidAccess, sizeof(rfidAccess)) == sizeof(rfidAccess);
-  bool hasDoors = prefs.getBytes("doors", doors, sizeof(doors)) == sizeof(doors);
 
   for (int i = 0; i < MAX_ROOMS; i++) {
-    if (!hasRfid) rfidAccess[i] = true;
-    if (!hasDoors || slotEmpty(i)) doors[i] = { 0, false, -1 };
     if (slotEmpty(i)) continue;
 
     esp_now_peer_info_t peer = {};
@@ -199,85 +202,22 @@ void loadPeers() {
   }
 }
 
-void printStatus() {
-  Serial.printf("Doorlock terhubung: %d/%d\n", peerCount, MAX_ROOMS);
-  for (int i = 0; i < MAX_ROOMS; i++) {
-    if (slotEmpty(i)) continue;
-    char battery[8] = "-";
-    if (doors[i].battery >= 0) snprintf(battery, sizeof(battery), "%d%%", doors[i].battery);
-    Serial.printf("Doorlock %d: %s, %s, %s, baterai %s (%02X:%02X:%02X:%02X:%02X:%02X)\n", i + 1,
-                  rfidAccess[i] ? "ALLOW" : "BLOCK", activityName(doors[i].activity),
-                  doors[i].connected ? "connected" : "disconnected", battery,
-                  doorlockMac[i][0], doorlockMac[i][1], doorlockMac[i][2], doorlockMac[i][3], doorlockMac[i][4], doorlockMac[i][5]);
-  }
-}
-
-void setRfidAccess(int number, bool allow) {
-  if (number < 1 || number > MAX_ROOMS || slotEmpty(number - 1)) {
-    Serial.printf("Doorlock %d tidak ada.\n", number);
-    return;
-  }
-
-  portENTER_CRITICAL(&mux);
-  rfidAccess[number - 1] = allow;
-  portEXIT_CRITICAL(&mux);
-  savePeers();
-  Serial.printf("Doorlock %d: %s, dikirim saat Doorlock bangun.\n", number, allow ? "ALLOW" : "BLOCK");
-}
-
-void addDoorlock(int slot, int rssi) {
-  portENTER_CRITICAL(&mux);
+void addDoorlock(int slot) {
   memcpy(doorlockMac[slot], currentMac, 6);
-  rfidAccess[slot] = true;
-  portEXIT_CRITICAL(&mux);
-  doors[slot] = { 0, true, -1 };
   peerCount++;
   savePeers();
-
-  Serial.printf("Doorlock %d connect: %02X:%02X:%02X:%02X:%02X:%02X (%d/%d, RSSI %d dBm)\n", slot + 1,
-                currentMac[0], currentMac[1], currentMac[2], currentMac[3], currentMac[4], currentMac[5],
-                peerCount, MAX_ROOMS, rssi);
 }
 
-void removeDoorlock(int slot, int rssi) {
-  uint8_t mac[6];
-  memcpy(mac, doorlockMac[slot], 6);
-  esp_now_del_peer(mac);
-
-  portENTER_CRITICAL(&mux);
+void removeDoorlock(int slot) {
+  esp_now_del_peer(doorlockMac[slot]);
   memset(doorlockMac[slot], 0, 6);
-  portEXIT_CRITICAL(&mux);
-  doors[slot] = { 0, false, -1 };
   peerCount--;
   savePeers();
-
-  Serial.printf("Doorlock %d disconnect: %02X:%02X:%02X:%02X:%02X:%02X (%d/%d, RSSI %d dBm)\n", slot + 1,
-                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], peerCount, MAX_ROOMS, rssi);
 }
 
-void onSniff(void *buf, wifi_promiscuous_pkt_type_t type) {
-  const wifi_promiscuous_pkt_t *pkt = (const wifi_promiscuous_pkt_t*)buf;
-  if (pkt->payload[0] != 0xD0) return;
-  memcpy(lastRssiMac, pkt->payload + 10, 6);
-  lastRssi = pkt->rx_ctrl.rssi;
-}
-
+// Callback jalan di task WiFi, jadi pesan cuma diantrekan; LCD diproses di loop()
 void onReceive(const uint8_t *mac, const uint8_t *data, int len) {
   if (len > (int)sizeof(RxEvent::data)) return;
-
-  if (len == sizeof(DoorStatusMessage) && data[0] == DOOR_STATUS_HEADER) {
-    portENTER_CRITICAL(&mux);
-    int slot = slotOf(mac);
-    bool allow = slot >= 0 && rfidAccess[slot];
-    portEXIT_CRITICAL(&mux);
-
-    if (slot >= 0) {
-      DoorMessage reply = { DOOR_MSG_HEADER, (uint8_t)(allow ? CMD_RFID_ALLOW : CMD_RFID_BLOCK) };
-      esp_now_send(mac, (uint8_t*)&reply, sizeof(reply));
-    }
-  }
-
-  int rssi = memcmp(lastRssiMac, mac, 6) == 0 ? lastRssi : 0;
 
   portENTER_CRITICAL(&mux);
   int next = (eventHead + 1) % MAX_EVENTS;
@@ -285,7 +225,6 @@ void onReceive(const uint8_t *mac, const uint8_t *data, int len) {
     memcpy(events[eventHead].mac, mac, 6);
     memcpy(events[eventHead].data, data, len);
     events[eventHead].len = len;
-    events[eventHead].rssi = rssi;
     eventHead = next;
   }
   portEXIT_CRITICAL(&mux);
@@ -306,24 +245,21 @@ bool popEvent(RxEvent &event) {
 void startPairing() {
   queueCount = 0;
   skippedCount = 0;
-  shownCount = 0;
   pairingStartedAt = millis();
   state = DETECTING;
-  show("Pairing", "Doorlock");
+  redraw();
 }
 
 void stopPairing() {
   queueCount = 0;
   state = IDLE;
-  showIdle();
+  redraw();
 }
 
 void askCandidate() {
   candidateNumber = freeSlot() + 1;
-  char text[16];
-  snprintf(text, sizeof(text), "Doorlock %d?", candidateNumber);
-  show("Connect", text);
   state = CONFIRMING;
+  redraw();
 }
 
 void nextCandidate() {
@@ -344,9 +280,8 @@ void skipCandidate() {
 }
 
 void sendChallenge() {
-  char text[16];
-  snprintf(text, sizeof(text), "Doorlock %d", candidateNumber);
-  show("Enkripsi", text);
+  state = ENCRYPTING;
+  redraw();
 
   memcpy(currentMac, queueMac[0], 6);
   esp_now_peer_info_t peer = {};
@@ -357,7 +292,6 @@ void sendChallenge() {
   AuthMessage challenge = { currentNonce, {0, 0, 0} };
   challengeSentAt = millis();
   esp_now_send(currentMac, (uint8_t*)&challenge, sizeof(challenge));
-  state = ENCRYPTING;
 }
 
 void encryptionFailed() {
@@ -374,30 +308,26 @@ void handleEvent(const RxEvent &event) {
   int len = event.len;
   int slot = slotOf(mac);
 
-  if (len == 1 && data[0] == MSG_DISCONNECT) {
-    if (slot >= 0) removeDoorlock(slot, event.rssi);
+  // Aktivitas dari Doorlock yang sudah terhubung ditampilkan sebentar di LCD
+  if (slot >= 0 && len == 1 && data[0] == MSG_DISCONNECT) {
+    removeDoorlock(slot);
+    showDoorlock(slot + 1, "Disconnect");
+    redraw();
     return;
   }
 
   if (slot >= 0 && len == sizeof(DoorMessage) && data[0] == DOOR_MSG_HEADER) {
-    uint8_t code = data[1];
-    if (code != EVT_LOCKED && code != EVT_UNLOCKED && code != EVT_BATTERY_SHUTDOWN && code != EVT_RFID_REJECTED) return;
-
-    doors[slot].activity = code;
-    doors[slot].connected = code != EVT_BATTERY_SHUTDOWN;
-    savePeers();
-    Serial.printf("Doorlock %d: %s (RSSI %d dBm)\n", slot + 1, activityName(code), event.rssi);
+    showDoorlock(slot + 1, activityName(data[1]));
+    redraw();
     return;
   }
 
   if (slot >= 0 && len == sizeof(DoorStatusMessage) && data[0] == DOOR_STATUS_HEADER) {
     const DoorStatusMessage *msg = (const DoorStatusMessage*)data;
-    doors[slot].activity = msg->unlocked ? EVT_UNLOCKED : EVT_LOCKED;
-    doors[slot].connected = true;
-    doors[slot].battery = msg->battery;
-    savePeers();
-    Serial.printf("Doorlock %d: %s, baterai %d%%, dibalas %s (RSSI %d dBm)\n", slot + 1,
-                  activityName(doors[slot].activity), msg->battery, rfidAccess[slot] ? "ALLOW" : "BLOCK", event.rssi);
+    char text[16] = "Baterai -";
+    if (msg->battery <= 100) snprintf(text, sizeof(text), "Baterai %d%%", msg->battery);
+    showDoorlock(slot + 1, text);
+    redraw();
     return;
   }
 
@@ -410,6 +340,7 @@ void handleEvent(const RxEvent &event) {
     memcpy(queueMac[queueCount], mac, 6);
     queueCount++;
     lastDetectedAt = millis();
+    if (state == DETECTING) redraw();
     return;
   }
 
@@ -422,8 +353,8 @@ void handleEvent(const RxEvent &event) {
     int freeIndex = freeSlot();
 
     if (memcmp(reply->proof, expectedProof, 3) == 0 && freeIndex >= 0) {
-      addDoorlock(freeIndex, event.rssi);
-      showResult("Connect!");
+      addDoorlock(freeIndex);
+      showDoorlock(candidateNumber, "Connect!");
       nextCandidate();
     } else {
       encryptionFailed();
@@ -462,32 +393,13 @@ void handleButtons() {
   } else if (state == CONFIRMING && noPressed) {
     buttonHandled = true;
     skipCandidate();
-    showResult("Dilewati");
+    showDoorlock(candidateNumber, "Dilewati");
     nextCandidate();
-  }
-}
-
-void handleSerial() {
-  if (!Serial.available()) return;
-
-  String command = Serial.readStringUntil('\n');
-  command.trim();
-
-  int number;
-  char action[8];
-  if (command == "Status") {
-    printStatus();
-  } else if (sscanf(command.c_str(), "Doorlock %d: %7s", &number, action) == 2 &&
-             (strcmp(action, "BLOCK") == 0 || strcmp(action, "ALLOW") == 0)) {
-    setRfidAccess(number, strcmp(action, "ALLOW") == 0);
-  } else {
-    Serial.println("Perintah: Status / Doorlock {n}: BLOCK / Doorlock {n}: ALLOW");
   }
 }
 
 void setup() {
   Serial.begin(115200);
-  delay(1000);
   pinMode(BUTTON_YES_PIN, INPUT_PULLUP);
   pinMode(BUTTON_PAIRING_PIN, INPUT_PULLUP);
 
@@ -498,54 +410,29 @@ void setup() {
   WiFi.mode(WIFI_STA);
   esp_wifi_set_channel(WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
   esp_now_init();
+  esp_now_register_recv_cb(onReceive);
 
   prefs.begin("gateway", false);
   loadPeers();
 
-  esp_now_register_recv_cb(onReceive);
-  wifi_promiscuous_filter_t filter = { WIFI_PROMIS_FILTER_MASK_MGMT };
-  esp_wifi_set_promiscuous_filter(&filter);
-  esp_wifi_set_promiscuous_rx_cb(onSniff);
-  esp_wifi_set_promiscuous(true);
-
-  showIdle();
+  redraw();
 }
 
 void loop() {
-  handleSerial();
-
   RxEvent event;
   while (popEvent(event)) handleEvent(event);
 
   handleButtons();
 
-  switch (state) {
-    case IDLE:
-      if (shownCount != peerCount) showIdle();
-      break;
-
-    case DETECTING:
-      if (queueCount != shownCount) {
-        char text[16];
-        snprintf(text, sizeof(text), "%d Doorlock", queueCount);
-        show("Terdeteksi", text);
-        shownCount = queueCount;
-      }
-
-      if (queueCount == 0 && millis() - pairingStartedAt > PAIRING_WINDOW_MS) {
-        show("Pairing", "Timeout");
-        delay(RESULT_SHOW_MS);
-        stopPairing();
-      } else if (queueCount > 0 && millis() - lastDetectedAt > DETECT_WINDOW_MS) {
-        askCandidate();
-      }
-      break;
-
-    case CONFIRMING:
-      break;
-
-    case ENCRYPTING:
-      if (millis() - challengeSentAt > CHALLENGE_TIMEOUT) encryptionFailed();
-      break;
+  if (state == DETECTING) {
+    if (queueCount == 0 && millis() - pairingStartedAt > PAIRING_WINDOW_MS) {
+      show("Pairing", "Timeout");
+      delay(RESULT_SHOW_MS);
+      stopPairing();
+    } else if (queueCount > 0 && millis() - lastDetectedAt > DETECT_WINDOW_MS) {
+      askCandidate();
+    }
+  } else if (state == ENCRYPTING && millis() - challengeSentAt > CHALLENGE_TIMEOUT) {
+    encryptionFailed();
   }
 }
