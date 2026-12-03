@@ -12,7 +12,7 @@
 # OS
 Thumbs.db
 .DS_Store
-dekstop.ini
+desktop.ini
 
 # Firebase
 .firebase/
